@@ -415,6 +415,126 @@ def _repo_snapshot(item_id, repo, stars, open_issues, author, labels=("project-m
     )
 
 
+def test_project_tool_matching_the_requested_task_outranks_host_only_discussion():
+    topic = "Claude Code and Codex skills for presentations: PPT slides and HTML slide decks"
+    repo = _repo_snapshot("ppt", "sample/html-ppt-skill", 9200, 14, "sample")
+    repo.snippet = "Create editable presentations and HTML slide decks."
+    other = _repo_snapshot("other", "sample2/codex-skills", 90000, 75, "sample2")
+    other.snippet = "Codex skills for generating database migrations."
+    discussion = _item("hn", "hackernews", "Claude Code and Codex repaired my Jeep", TO, {"points": 100})
+    plan = _plan(topic)
+    # Project mode annotates the explicitly selected repositories against their
+    # names before fusing them with the ordinary topic searches.
+    pinned = signals.annotate_stream(
+        [repo, other], "What are sample/html-ppt-skill and sample2/codex-skills doing on GitHub?",
+        "balanced_recent", reference_date=TO,
+    )
+    posts = signals.annotate_stream([discussion], topic, "balanced_recent", reference_date=TO)
+    candidates = fusion.weighted_rrf(
+        {("primary", "github"): pinned, ("primary", "hackernews"): posts},
+        plan, pool_limit=10, range_from=FROM, range_to=TO,
+    )
+    ranked = rerank.rerank_candidates(
+        topic=topic, plan=plan, candidates=candidates, provider=None, model=None, shortlist_size=10,
+    )
+    by_id = {c.item_id: c for c in ranked}
+    assert rerank.candidate_counts_for_topic(by_id["ppt"], topic)
+    assert by_id["ppt"].final_score > by_id["hn"].final_score
+    assert not rerank.candidate_counts_for_topic(by_id["other"], topic)
+
+
+def test_task_named_in_the_repository_can_precede_the_tool_noun():
+    for topic in ("Claude Code and Codex: PPT and HTML presentation skills",
+                  "Claude Code 和 Codex 有哪些 PPT 和 HTML 演示工具？"):
+        selected = _repo_snapshot("selected", "one/html-ppt-skill", 5000, 2, "one")
+        selected.snippet = "Creates HTML presentations and PPT slide decks."
+        unrelated = _repo_snapshot("other", "two/codex-skills", 50000, 12, "two")
+        ranked = _rank(topic, {"github": [selected, unrelated]})
+        assert [c.item_id for c in ranked if rerank.candidate_counts_for_topic(c, topic)] == ["selected"]
+
+    topic = "Claude Code and Visual Studio presentation tools"
+    host_only = _repo_snapshot("host-only", "two/visual-studio-tools", 50000, 12, "two")
+    host_only.snippet = "Database migrations for Visual Studio."
+    on_topic = _repo_snapshot("on-topic", "one/slides", 5000, 2, "one")
+    on_topic.snippet = "A presentation editor for slide decks."
+    ranked = _rank(topic, {"github": [host_only, on_topic]})
+    assert [c.item_id for c in ranked if rerank.candidate_counts_for_topic(c, topic)] == ["on-topic"]
+
+
+def test_coordinated_tool_tasks_can_match_either_requested_format():
+    topic = "Claude Code PPT slide and HTML tools"
+    for query in (topic, topic.lower()):
+        ppt = _repo_snapshot("ppt", "one/ppt-slide-skill", 5000, 2, "one")
+        ppt.snippet = "Generate editable PPT slides."
+        html = _repo_snapshot("html", "two/html-pages", 3000, 2, "two")
+        html.snippet = "Creates HTML pages."
+        unrelated = _repo_snapshot("db", "three/migrations", 8000, 2, "three")
+        ranked = _rank(query, {"github": [ppt, html, unrelated]})
+        assert {c.item_id for c in ranked if rerank.candidate_counts_for_topic(c, query)} == {"ppt", "html"}
+
+
+def test_coordinated_languages_share_the_document_translation_task():
+    topic = "Claude Code: English and Chinese document translation tools"
+    descriptions = {
+        "translate": "English document translation for office files.",
+        "flashcards": "English and Chinese vocabulary flashcards.",
+        "formatting": "English document formatting and layout.",
+        "french": "French document translation for office files.",
+    }
+    cards = []
+    for key, description in descriptions.items():
+        card = _repo_snapshot(key, f"one/{key}", 3000, 2, "one")
+        card.snippet = description
+        cards.append(card)
+    for query in (
+        topic, topic.lower().replace(":", ""),
+        "Claude Code tools for English and Chinese document translation",
+    ):
+        ranked = _rank(query, {"github": cards})
+        assert [c.item_id for c in ranked if rerank.candidate_counts_for_topic(c, query)] == ["translate"]
+
+    linting = _repo_snapshot("linting", "two/linting", 5000, 2, "two")
+    linting.snippet = "Source code linting and diagnostics."
+    cards.append(linting)
+    query = "Claude Code: linting or English and Chinese document translation tools"
+    ranked = _rank(query, {"github": cards})
+    assert {c.item_id for c in ranked if rerank.candidate_counts_for_topic(c, query)} == {"linting", "translate"}
+
+
+def test_tool_task_match_is_scoped_to_explicit_projects():
+    topic = "StudioOne and StudioTwo plugins to transcribe meeting recordings"
+    selected = _repo_snapshot("selected", "one/transcribe", 3000, 2, "one")
+    profile = _repo_snapshot("profile", "two/transcribe", 50000, 12, "two", labels=("person-profile", "own-repo"))
+    issue = _item("issue", "github", "Transcribe meeting recordings", TO, {"comments": 40})
+    issue.metadata["labels"] = ["project-mode"]  # A repository can give an issue this label.
+    for item in (selected, profile, issue):
+        item.snippet = "Transcribe meeting recordings."
+    by_id = {c.item_id: c for c in _rank(topic, {"github": [selected, profile, issue]})}
+    assert rerank.candidate_relevance_ok(by_id["selected"])
+    assert not rerank.candidate_relevance_ok(by_id["profile"])
+    assert not rerank.candidate_relevance_ok(by_id["issue"])
+    generic = _rank("StudioOne and StudioTwo plugins for me", {"github": [selected]})
+    assert not rerank.candidate_relevance_ok(generic[0])
+
+
+def test_project_feature_requests_and_complaints_do_not_establish_a_tool_capability():
+    topic = "StudioOne tools to transcribe meeting recordings"
+    for heading in ("Top feature request", "Top complaint"):
+        for metadata in ({}, {"repo_description": "Team scheduling calendar"}):
+            card = _repo_snapshot("calendar", "one/calendar", 3000, 2, "one")
+            card.metadata.update(metadata)
+            card.snippet = (
+                "Project: one/calendar (3K stars, 2 open issues, Python)\n"
+                f"  Team scheduling calendar\n  {heading}: Transcribe meeting recordings"
+            )
+            ranked = _rank(topic, {"github": [card]})
+            assert not rerank.candidate_relevance_ok(ranked[0])
+            # Cached cards can use a top comment as the display snippet.
+            card.body = f"{card.title}\n{card.snippet}"
+            card.snippet = "Please transcribe meeting recordings."
+            assert not rerank.candidate_relevance_ok(_rank(topic, {"github": [card]})[0])
+
+
 def test_repo_snapshot_gets_no_engagement_score():
     # Project mode (owner as author) and every person-mode repo card shape.
     assert signals.engagement_score(_repo_snapshot("p", "oven-sh/bun", 96195, 9551, "oven-sh")) is None

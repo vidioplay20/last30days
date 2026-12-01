@@ -4717,6 +4717,8 @@ def _assess_data_freshness(report: schema.Report) -> str | None:
             if source == "jobs":
                 continue
             for item in items:
+                if (item.metadata or {}).get("date_is_snapshot"):
+                    continue
                 published = dates.parse_date(item.published_at)
                 if published is not None and published.date() <= cutoff_day:
                     ages.append((cutoff_day - published.date()).days)
