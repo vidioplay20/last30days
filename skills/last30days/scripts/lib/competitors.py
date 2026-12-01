@@ -6,17 +6,19 @@ titles and snippets with deterministic text mining. No LLM call — the
 hosting reasoning model can always override discovery via
 `--competitors-list`.
 
-Returned list is ordered by score (frequency across queries) and capped to
-the caller's requested count.
+Comparison titles from distinct hosts can identify peers directly. With
+limited evidence, keyword frequency supplies the ranking. The requested count
+is an upper bound.
 """
 
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import company_resolve, dates, grounding, log
+from . import company_resolve, dates, grounding, log, relevance
+from .company_names import name_key
 from .resolve import _has_backend
 
 # Peer cap vs total vs-entity cap (main + peers).
@@ -151,38 +153,270 @@ def _normalize_candidate(candidate: str) -> str:
     return re.sub(r"\s+", " ", candidate).strip(".,;:!?'\"()[] ")
 
 
+_TABLE_FEATURE_CELLS = re.compile(r"^([ \t]*\|[ \t]*[^|\s][^|\r\n]*\|)[^\r\n]*\|[^\r\n]*$", re.MULTILINE)
+_ALTERNATIVE_USE_CASE = re.compile(r"(\balternatives?)\s+for\s+[^|:;?–—-]*", re.IGNORECASE)
+_PEER_INTRO = re.compile(
+    r"\b(?:(?P<explicit>(?:alternatives?|competitors?|other options?) (?:include|are))|"
+    r"try|choose|consider|recommend|switch to)\s+", re.IGNORECASE,
+)
+_PEER_LIST_JOIN = re.compile(r"(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)", re.IGNORECASE)
+_PEER_LIST_END = re.compile(
+    r"\s*(?:$|[|.!?;])|\s+(?:instead\b|as an? (?:alternative|competitor|option)\b)", re.IGNORECASE,
+)
+_PEER_DESCRIPTION = re.compile(
+    r"\s+(?:competes with|(?:is|as) (?:also )?(?:an? |another )?(?:\w+ ){0,2}(?:alternative|competitor|option))\b",
+    re.IGNORECASE,
+)
+
+
+def _comparison_snippet_peers(snippet: str, participants: set[str]) -> list[str]:
+    """Read additional choices in an excerpt whose title already identifies the comparison."""
+    # A sentence boundary ends a name, while the period in "U.S. Bank" does not.
+    snippet = re.sub(r"(?<!\b[A-Z])\.(?=\s)|[\r\n]+", "|", snippet)
+    names = []
+    for intro in _PEER_INTRO.finditer(snippet):
+        pos = intro.end()
+        choices = []
+        end = pos
+        while match := _CAPITALIZED_PHRASE.match(snippet, pos):
+            choices.append(match.group())
+            end = match.end()
+            separator = _PEER_LIST_JOIN.match(snippet, end)
+            if not separator:
+                break
+            pos = separator.end()
+        # "Try A or B." offers choices. "Try A for exports" can describe a feature.
+        if intro["explicit"] or _PEER_LIST_END.match(snippet, end):
+            names.extend(choices)
+    names.extend(
+        match.group() for match in _CAPITALIZED_PHRASE.finditer(snippet)
+        if _PEER_DESCRIPTION.match(snippet, match.end())
+    )
+    # Compare quoted choices to a known participant. A separate comparison of
+    # file formats or features in the same excerpt cannot nominate a product.
+    for clause in re.split(r"[|;!?]", snippet):
+        comparison = re.sub(r"\s+compared\s+(?:with|to)\s+", " vs ", clause, flags=re.IGNORECASE)
+        intro = re.search(r"\b(?:between|compare|compares|compared|comparing)\s+", comparison, re.IGNORECASE)
+        if intro:
+            comparison = re.sub(r"\s+(?:and|with|to)\s+", " vs ", comparison[intro.end():],
+                                count=1, flags=re.IGNORECASE)
+        sides = _comparison_title_names(comparison.strip(" .\t"))
+        if any(name_key(side) in participants for side in sides):
+            names.extend(sides)
+    return list(dict.fromkeys(names))
+
+
+def _search_result_phrases(
+    item: dict, topic_tokens: set[str], participants: set[str], *,
+    title_names: list[str] | None = None,
+) -> list[str]:
+    """Mine each search field independently, preserving the only usable brand spelling."""
+    title = item.get("title")
+    snippet = item.get("snippet")
+    title = title if isinstance(title, str) else ""
+    snippet = snippet if isinstance(snippet, str) else ""
+    if participants:
+        # "Alternatives for UI design" names a use case. Peers may follow a colon.
+        title = _ALTERNATIVE_USE_CASE.sub(r"\1", title)
+        # Keep the row label. A blank corner cell starts a column-header row.
+        snippet = _TABLE_FEATURE_CELLS.sub(r"\1", snippet)
+    if title_names is None:
+        snippet_phrases = _CAPITALIZED_PHRASE.findall(snippet)
+    else:
+        snippet_phrases = _comparison_snippet_peers(snippet, participants)
+
+    # "Gamma vs Canva | Gamma.app" on gamma.app credits the publisher.
+    # Keep a domain-only brand or a domain explicitly named by another site.
+    headline, separator, credit = title.rpartition("|")
+    credit = credit.strip().lower().removeprefix("www.")
+    if separator and "." in credit and credit == company_resolve._site_host(item.get("url")):
+        brand_label = credit.split(".", 1)[0]
+        headline_phrases = title_names if title_names is not None else _CAPITALIZED_PHRASE.findall(headline)
+        phrases = headline_phrases + snippet_phrases
+        publisher_is_topic = bool(_identity_token_set([brand_label]) & topic_tokens)
+        brand_is_named = _candidate_ok(brand_label, topic_tokens) and any(
+            _normalize_candidate(phrase).lower() == brand_label for phrase in phrases
+        )
+        if publisher_is_topic or brand_is_named:
+            # The same domain can also appear in the headline or the snippet.
+            spellings = {credit, f"www.{credit}"}
+            return [phrase for phrase in phrases if spellings.isdisjoint(_brand_tokens(phrase))]
+
+    headline_phrases = title_names if title_names is not None else _CAPITALIZED_PHRASE.findall(title)
+    return headline_phrases + snippet_phrases
+
+
+_VERSUS = re.compile(r"\s+(?:vs\.?|versus)\s+", re.IGNORECASE)
+_TITLE_BREAK = re.compile(r"[|:?,]|\s+[-–—]\s+")
+_TITLE_SUFFIX = re.compile(r"\s+(?:\((?:19|20)\d{2}\)|compared)$", re.IGNORECASE)
+_BARE_YEAR = re.compile(r"\s+(?:19|20)\d{2}$")
+_CATEGORY_ENDINGS = frozenset({"apps", "editors", "platforms", "providers", "services", "tools"})
+
+
+def _comparison_title_names(title: str) -> list[str]:
+    """Read literal names on the sides of a comparison, before any subtitle."""
+    for clause in _TITLE_BREAK.split(title):
+        sides = _VERSUS.split(clause.strip())
+        if len(sides) < 2:
+            continue
+        # A trailing edition year often qualifies the article. Keep a comparison
+        # between separately dated editions on the ordinary keyword path.
+        if any(_BARE_YEAR.search(side) for side in sides[:-1]):
+            continue
+        sides[-1] = _BARE_YEAR.sub("", sides[-1])
+        names = [_TITLE_SUFFIX.sub("", side).strip() for side in sides]
+        names = [
+            name for name in names if _CAPITALIZED_PHRASE.fullmatch(name) and _candidate_ok(name, set())
+        ]
+        if len({name.lower() for name in names}) >= 2:
+            return names
+    return []
+
+
+def _distinct_category_name(name: str, topic_words: list[str], topic_tokens: set[str]) -> bool:
+    """A complete name such as PDF Expert or VS Code can contain the category word."""
+    words = name_key(name).split()
+    distinguishing = set(words).difference(topic_words)
+    acronym = any(word.isupper() and word.lower() in distinguishing for word in name.split())
+    return (
+        len(words) > 1 and bool(distinguishing - _STOPWORD_TOKENS or acronym)
+        and "".join(topic_words) not in _identity_token_set(words)
+        and "".join(words) not in topic_tokens
+    )
+
+
+def _connected_comparisons(comparisons: dict[int, list[str]], topic_identity: str) -> set[int]:
+    """Follow shared comparison participants starting at the named topic."""
+    groups = {
+        index: {name_key(name).replace(" ", "") for name in names}
+        for index, names in comparisons.items()
+    }
+    by_participant: dict[str, set[int]] = defaultdict(set)
+    for index, group in groups.items():
+        for participant in group:
+            by_participant[participant].add(index)
+    reached: set[int] = set()
+    pending = [topic_identity]
+    while pending:
+        for index in by_participant.get(pending.pop(), ()):
+            if index not in reached:
+                reached.add(index)
+                pending.extend(groups[index])
+    return reached
+
+
+def _corroborated_titles(
+    items: list[dict], hosts: list[str], topic: str, topic_tokens: set[str],
+) -> dict[int, list[str]]:
+    """Confirm a comparison with another host's comparison or a field naming the pair."""
+    comparisons: dict[int, list[str]] = {}
+    fields: list[tuple[str, set[str]]] = []
+    publishers: dict[str, set[str]] = defaultdict(set)
+    headline_hosts: dict[str, set[str]] = defaultdict(set)
+    for index, (item, host) in enumerate(zip(items, hosts)):
+        title = item.get("title")
+        if not host:
+            continue
+        snippet = item.get("snippet")
+        if isinstance(snippet, str):
+            fields.append((host, {phrase.lower() for phrase in _CAPITALIZED_PHRASE.findall(snippet)}))
+        if not isinstance(title, str):
+            continue
+        names = _comparison_title_names(title)
+        headline = {phrase.lower() for phrase in _CAPITALIZED_PHRASE.findall(title)}
+        headline.update(name.lower() for name in names)
+        fields.append((host, headline))
+        for key in headline:
+            headline_hosts[key].add(host)
+        if names:
+            comparisons[index] = names
+            for name in names:
+                publishers[name.lower()].add(host)
+    shared = {name for name, sources in publishers.items() if len(sources) > 1}
+    topic_words = name_key(topic).split()
+    category = bool(
+        topic_words and topic_words[-1] in _CATEGORY_ENDINGS
+        and " ".join(topic_words) not in publishers and " ".join(topic_words[:-1]) not in publishers
+    )
+    verified = {}
+    for index, names in comparisons.items():
+        sides = {name.lower() for name in names}
+        if sides.isdisjoint(shared) and not any(
+            host != hosts[index] and len(sides & names_in_field) >= 2 for host, names_in_field in fields
+        ):
+            continue
+        verified[index] = names
+
+    related = _connected_comparisons(verified, "".join(topic_words))
+    confirmed = {}
+    for index, names in verified.items():
+        if related and index not in related:
+            # A corroborated comparison about a different subject cannot supply peers.
+            confirmed[index] = []
+            continue
+        peers = [
+            name for name in names
+            if _candidate_ok(name, topic_tokens) or (
+                category and len(headline_hosts[name.lower()]) > 1
+                and _distinct_category_name(name, topic_words, topic_tokens)
+            )
+        ]
+        if peers:
+            confirmed[index] = peers
+    return confirmed
+
+
 def _extract_peer_entities(
     items: list[dict], topic: str, limit: int,
 ) -> list[str]:
-    """Score capitalized candidates across SERP items and return top `limit`.
-
-    Scoring is bag-of-phrases frequency across all items in the input. Ties
-    are broken by first-seen order so the output is deterministic.
-    """
+    """Rank named comparison participants, with keyword frequency as fallback."""
     topic_tokens = _topic_tokens(topic)
+    hosts = [company_resolve._site_host(item.get("url")) for item in items]
+    comparisons = _corroborated_titles(items, hosts, topic, topic_tokens)
+    participants = {name_key(name) for names in comparisons.values() for name in names}
+    if participants:
+        participants.add(name_key(topic))
+    compared: set[str] = set()
+    mentions: dict[str, set[str]] = defaultdict(set)
     counts: Counter[str] = Counter()
-    first_seen: dict[str, int] = {}
-    order = 0
-    # Group candidates into a frequency map keyed by lowercased normalized
-    # form so "xAI" and "xAI" count together regardless of case.
     canonical: dict[str, str] = {}
-    for item in items:
-        text = f"{item.get('title', '')} {item.get('snippet', '')}"
-        for raw in _CAPITALIZED_PHRASE.findall(text):
+    for index, item in enumerate(items):
+        names = comparisons.get(index)
+        if names == []:
+            continue  # This comparison belongs to a different topic.
+        excerpt = item.get("snippet")
+        if names and isinstance(excerpt, str):
+            # A bare name can corroborate another site's nomination. It cannot
+            # nominate a product on its own, even when two sites repeat it.
+            standalone = excerpt.strip(" \t\r\n.!?")
+            if _CAPITALIZED_PHRASE.fullmatch(standalone):
+                mentions[standalone.lower()].add(hosts[index])
+        names_in_title = set(names or ())
+        phrases = _search_result_phrases(item, topic_tokens, participants, title_names=names)
+        for raw in phrases:
             candidate = _normalize_candidate(raw)
-            if not _candidate_ok(candidate, topic_tokens):
+            in_title = raw in names_in_title
+            if not in_title and not _candidate_ok(candidate, topic_tokens):
                 continue
             key = candidate.lower()
-            if key not in canonical:
-                canonical[key] = candidate
-                first_seen[key] = order
-                order += 1
+            canonical.setdefault(key, candidate)
             counts[key] += 1
+            if in_title:
+                compared.add(key)
+            if comparisons and hosts[index]:
+                mentions[key].add(hosts[index])
 
-    ranked_keys = sorted(
-        counts.keys(),
-        key=lambda k: (-counts[k], first_seen[k]),
-    )
+    # A second result from the same host cannot vouch for an incidental phrase.
+    # With sparse results, preserve the original frequency and first-seen order.
+    if compared:
+        eligible = (key for key in counts if key in compared or (
+            len(mentions[key]) > 1 and key not in relevance.STOPWORDS
+        ))
+        ranked_keys = sorted(
+            eligible, key=lambda key: (key in compared, len(mentions[key]), counts[key]), reverse=True,
+        )
+    else:
+        ranked_keys = sorted(counts, key=counts.__getitem__, reverse=True)
     return [canonical[k] for k in ranked_keys[:limit]]
 
 
@@ -331,27 +565,24 @@ def discover_competitors(
 
     date_range = dates.get_date_range(lookback_days)
     queries = _queries_for(topic)
-    collected: list[dict] = []
-    searches_run = 0
-
-    def _search(label: str, query: str) -> tuple[str, list[dict]]:
-        items, _artifact = grounding.web_search(query, date_range, config)
-        return label, items
-
+    results_by_query: dict[str, list[dict]] = {}
     with ThreadPoolExecutor(max_workers=min(len(queries), MAX_DISCOVERY_WORKERS)) as executor:
         futures = {
-            executor.submit(_search, label, q): label
-            for label, q in queries.items()
+            executor.submit(grounding.web_search, query, date_range, config): label
+            for label, query in queries.items()
         }
         for future in as_completed(futures):
             label = futures[future]
             try:
-                _label, items = future.result()
-                collected.extend(items)
-                searches_run += 1
+                items, _artifact = future.result()
+                results_by_query[label] = list(items)
             except Exception as exc:
                 _log(f"Search failed for {label}: {exc}")
 
+    # First-seen breaks frequency ties. Keep declared query order and each
+    # provider's result order, regardless of when the workers finish.
+    collected = [item for label in queries for item in results_by_query.get(label, [])]
+    searches_run = len(results_by_query)
     serp_names = _extract_peer_entities(collected, topic, limit=count) if collected else []
     entities = _merge_peer_names(exa_names, serp_names, limit=count)
     if not entities:
